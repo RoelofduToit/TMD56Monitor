@@ -41,6 +41,7 @@ struct Tmd56Source {
     double origin_mono;
     double next_query_mono;
     double reply_deadline_mono;
+    double query_sent_mono;
     bool waiting_reply;
     bool have_reading;
     unsigned char rx[TMD_RX_CAP];
@@ -375,6 +376,13 @@ static int tmd_read_pending(Tmd56Source *source)
     return 0;
 }
 
+/* The period runs from query to query, so reply latency does not stretch it. */
+static void tmd_schedule_next(Tmd56Source *source, double now)
+{
+    double next = source->query_sent_mono + source->period_s;
+    source->next_query_mono = next > now ? next : now;
+}
+
 static int tmd_emit_latest(Tmd56Source *source, TemperatureMeasurement *out, double now)
 {
     unsigned char newest[TMD_FRAME_LEN];
@@ -395,7 +403,7 @@ static int tmd_emit_latest(Tmd56Source *source, TemperatureMeasurement *out, dou
     measurement_set(out, t1, t2, elapsed, true);
     source->waiting_reply = false;
     source->have_reading = true;
-    source->next_query_mono = now + source->period_s;
+    tmd_schedule_next(source, now);
     tmd_note(source, "Reading the meter", false);
     return 1;
 }
@@ -420,6 +428,7 @@ static int tmd_send_query(Tmd56Source *source, double now)
         return 0;
     }
     source->waiting_reply = true;
+    source->query_sent_mono = now;
     source->reply_deadline_mono = now + tmd_reply_budget(source);
     if (!source->have_reading) {
         tmd_note(source, "Waiting for the meter", true);
@@ -446,7 +455,7 @@ static int tmd_get(MeasurementSource *self, TemperatureMeasurement *out)
         if (now >= source->reply_deadline_mono) {
             source->waiting_reply = false;
             source->rx_len = 0;
-            source->next_query_mono = now + source->period_s;
+            tmd_schedule_next(source, now);
             tmd_note(source, "No reply from the meter", true);
         }
         return 0;

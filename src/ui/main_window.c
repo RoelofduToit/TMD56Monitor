@@ -1,5 +1,7 @@
 #include "ui/main_window.h"
 
+#include "alarm.h"
+#include "settings.h"
 #include "sources/tmd56_source.h"
 #include "ui/live_plot.h"
 #include "ui/toolbar_mode.h"
@@ -75,7 +77,6 @@ typedef struct {
     GtkWidget *scenario_dropdown;
     GtkWidget *interval_box;
     GtkWidget *interval_dropdown;
-    GtkWidget *action_row;
     GtkWidget *file_button;
     GtkWidget *file_box;
     GtkWidget *file_label;
@@ -84,6 +85,8 @@ typedef struct {
     GtkWidget *port_box;
     GtkWidget *port_dropdown;
     char port_name[256];
+    char preferred_port[256];
+    bool restoring;
     char port_signature[4096];
     int port_scan_ticks;
     bool ports_scanned;
@@ -97,7 +100,6 @@ typedef struct {
     GtkWidget *restart_button;
     GtkWidget *session_box;
     GtkWidget *session_hint;
-    GtkWidget *about_button;
     GtkWidget *t1_value;
     GtkWidget *t2_value;
     GtkWidget *dt_value;
@@ -111,14 +113,24 @@ typedef struct {
     GtkWidget *session_entry;
     GtkWidget *log_button;
     GtkWidget *state_label;
+    GtkWidget *status_bar;
     GtkWidget *spike_box;
     GtkWidget *spike_check;
     GtkWidget *spike_spin;
-    GtkWidget *export_button, *log_path, *connection, *cursor;
+    GtkWidget *export_button, *log_path, *cursor;
     GtkWidget *channel_checks[3], *auto_y, *y_low, *y_high;
     GtkWidget *refresh_button;
     GtkWidget *notes, *reading_state, *review_button;
     double drag_start;
+    AlarmLimits limits[2];
+    AlarmState alarm[2];
+    int64_t lost_since[2];
+    gint64 last_sound;
+    GtkWidget *channel_box[2], *alarm_badge[2];
+    GtkWidget *high_on[2], *high[2], *low_on[2], *low[2];
+    GtkWidget *alarm_sound, *alarm_button, *silence_button;
+    bool monitoring, silenced, sounding;
+    void (*play_alarm)(GtkWidget *widget);
     AppSourceKind history_source;
     bool allow_reset, exported, allow_close;
     GtkWidget *recording_state;
@@ -142,6 +154,14 @@ static void reset_plot_cursor(Ui *ui)
 {
     ui->cursor_active = false;
     gtk_label_set_text(GTK_LABEL(ui->cursor), "Scroll to zoom · drag to pan · hover to inspect samples");
+}
+
+/* Back to the selected time range, dropping any zoom or pan. */
+static void reset_plot_view(Ui *ui)
+{
+    ui->plot.manual_time = false;
+    ui->plot.have_span = false;
+    reset_plot_cursor(ui);
 }
 
 static const char *interval_items[8];
@@ -230,7 +250,7 @@ static GtkWidget *make_channel(const char *name, const char *channel_class,
     GtkWidget *channel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     GtkWidget *title = gtk_label_new(name);
     GtkWidget *reading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget *number = gtk_label_new("—");
+    GtkWidget *number = gtk_label_new("--.-");
     GtkWidget *unit = gtk_label_new("°C");
     GtkWidget *statistics = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *stats = gtk_label_new("MIN —    MAX —    AVG —");
@@ -248,7 +268,7 @@ static GtkWidget *make_channel(const char *name, const char *channel_class,
     gtk_widget_set_halign(number, GTK_ALIGN_START);
     gtk_widget_set_valign(unit, GTK_ALIGN_CENTER);
     gtk_label_set_selectable(GTK_LABEL(number), TRUE);
-    gtk_label_set_width_chars(GTK_LABEL(number), 6);
+    gtk_label_set_width_chars(GTK_LABEL(number), 4);
     gtk_label_set_xalign(GTK_LABEL(number), 0.0f);
     gtk_label_set_xalign(GTK_LABEL(stats), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(stats), PANGO_ELLIPSIZE_END);
@@ -325,7 +345,7 @@ static const char *display_reading(const char *formatted)
 {
     const char *text = formatted + strspn(formatted, " ");
     if (strcmp(text, "----") == 0) {
-        return "——";
+        return "--.-";
     }
     return text;
 }
@@ -345,6 +365,25 @@ static void format_channel_stats(char *buf, size_t len, bool have, double min_v,
     format_tenth(max_text, sizeof max_text, max_v);
     format_tenth(avg_text, sizeof avg_text, sum / (double)count);
     snprintf(buf, len, "MIN %s    MAX %s    AVG %s", min_text, max_text, avg_text);
+}
+
+static void set_label(GtkWidget *label, const char *text);
+
+/* Dimmed placeholder while there is no reading. */
+static void set_reading(GtkWidget *label, const char *formatted)
+{
+    const char *text = display_reading(formatted);
+    set_label(label, text);
+    if (strcmp(text, "--.-") == 0) {
+        gtk_widget_add_css_class(label, "empty-reading");
+    } else {
+        gtk_widget_remove_css_class(label, "empty-reading");
+    }
+}
+
+static bool session_name_blank(const char *text)
+{
+    return text == NULL || text[strspn(text, " \t")] == '\0';
 }
 
 static bool session_name_usable(const char *text)
@@ -369,8 +408,6 @@ static void set_status_class(GtkWidget *label, const char *klass)
     gtk_widget_remove_css_class(label, "status-offline");
     gtk_widget_add_css_class(label, klass);
 }
-
-static void set_label(GtkWidget *label, const char *text);
 
 static void update_file_label(Ui *ui)
 {
@@ -398,7 +435,8 @@ static const char *overlay_for(const Ui *ui)
         return "Play the replay file";
     }
     if (!app_is_acquiring(ui->app)) {
-        return "Start acquisition";
+        return app_source(ui->app) == APP_SOURCE_SIMULATOR ? "Press Start simulation"
+                                                         : "Press Connect to begin";
     }
     return "Waiting for samples";
 }
@@ -437,20 +475,77 @@ static void set_label(GtkWidget *label, const char *text)
     gtk_label_set_text(GTK_LABEL(label), text);
 }
 
-static const char *selected_text(GtkWidget *dropdown, const char *const *items, guint limit)
-{
-    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(dropdown));
-    if (selected == GTK_INVALID_LIST_POSITION || selected >= limit || items[selected] == NULL) {
-        return "—";
-    }
-    return items[selected];
-}
-
 static void field_visible(GtkWidget *widget, gboolean visible)
 {
     gtk_widget_set_visible(widget, visible);
     GtkWidget *parent = gtk_widget_get_parent(widget);
     if (GTK_IS_FLOW_BOX_CHILD(parent)) gtk_widget_set_visible(parent, visible);
+}
+
+#define ALARM_REPEAT_US (3 * G_USEC_PER_SEC)
+
+static void play_alarm_sound(GtkWidget *widget)
+{
+#ifndef G_OS_WIN32
+    static const char *const players[][4] = {
+        {"canberra-gtk-play", "-i", "alarm-clock-elapsed", NULL},
+        {"paplay", "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga", NULL, NULL},
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(players); i++) {
+        if (g_spawn_async(NULL, (char **)players[i], NULL,
+                          G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                              G_SPAWN_STDERR_TO_DEV_NULL,
+                          NULL, NULL, NULL, NULL)) {
+            return;
+        }
+    }
+#endif
+    gdk_display_beep(gtk_widget_get_display(widget));
+}
+
+static void update_alarms(Ui *ui)
+{
+    static const char *const classes[] = {NULL, "alarm-high", "alarm-low", "alarm-lost"};
+    static const char *const words[] = {"", "HIGH ALARM", "LOW ALARM", "NO READING"};
+    const TemperatureMeasurement *latest = app_latest(ui->app);
+    bool live = app_source(ui->app) != APP_SOURCE_REPLAY;
+    bool running = app_is_acquiring(ui->app);
+    /* Acquisition ended by itself, for example because the cable came out. */
+    bool dropped = live && ui->monitoring && !running;
+    gint64 now = g_get_monotonic_time();
+    bool active = false, armed = false;
+
+    for (int ch = 0; ch < 2; ch++) {
+        AlarmState state = ui->alarm[ch];
+        double value = latest == NULL ? nan("") : ch == 0 ? latest->t1 : latest->t2;
+        bool missing = live && (!isfinite(value) || app_source_attention(ui->app));
+
+        armed = armed || alarm_armed(&ui->limits[ch]);
+        if (!alarm_armed(&ui->limits[ch]) || (!running && !dropped)) {
+            state = ALARM_NONE;
+            ui->lost_since[ch] = 0;
+        } else if (dropped) {
+            state = ALARM_NO_READING;
+        } else if (!(app_spike_filter_enabled(ui->app) && latest != NULL && latest->suspicious)) {
+            state = alarm_live(&ui->limits[ch], state, measurement_display_tenth(value),
+                               missing, now, &ui->lost_since[ch]);
+        }
+        if (state != ui->alarm[ch] && state != ALARM_NONE) {
+            ui->silenced = false; /* A new alarm is heard even after silencing. */
+        }
+        ui->alarm[ch] = state;
+        for (int i = 1; i < 4; i++) {
+            if ((int)state == i) gtk_widget_add_css_class(ui->channel_box[ch], classes[i]);
+            else gtk_widget_remove_css_class(ui->channel_box[ch], classes[i]);
+        }
+        set_label(ui->alarm_badge[ch], words[state]);
+        gtk_widget_set_visible(ui->alarm_badge[ch], state != ALARM_NONE);
+        active = active || state != ALARM_NONE;
+    }
+    ui->sounding = active && live && !ui->silenced &&
+                   gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->alarm_sound));
+    gtk_widget_set_visible(ui->silence_button, ui->sounding);
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(ui->alarm_button), armed ? "Alarms on" : "Alarms off");
 }
 
 static void refresh_ui(Ui *ui)
@@ -465,7 +560,6 @@ static void refresh_ui(Ui *ui)
     bool spike = latest != NULL && latest->suspicious;
     char text[192];
     char grouped[48];
-    const char *session;
     const char *replay_path;
     bool replay_loaded;
     bool replay_paused;
@@ -485,9 +579,9 @@ static void refresh_ui(Ui *ui)
         } else {
             measurement_format_reading(delta_text, sizeof delta_text, nan(""));
         }
-        set_label(ui->t1_value, display_reading(t1_text));
-        set_label(ui->t2_value, display_reading(t2_text));
-        set_label(ui->dt_value, display_reading(delta_text));
+        set_reading(ui->t1_value, t1_text);
+        set_reading(ui->t2_value, t2_text);
+        set_reading(ui->dt_value, delta_text);
     }
     gtk_widget_set_visible(ui->spike_mark, spike);
 
@@ -519,71 +613,13 @@ static void refresh_ui(Ui *ui)
     replay_loaded = replay_path != NULL && replay_path[0] != '\0';
     replay_paused = app_replay_paused(ui->app);
     {
-        const char *state_class = "status-offline";
-        char line[512];
-        const char *speed_text = selected_text(ui->speed_dropdown, SPEED_ITEMS, 5);
-        const char *sample_text = selected_text(ui->interval_dropdown, interval_items,
-                                                (guint)tmd_interval_count());
-        const char *device_name = simulator ? "SIMULATOR" : tmd ? "TMD-56" : "REPLAY FILE";
-
-        if ((level == APP_LEVEL_ERROR || level == APP_LEVEL_WARNING) &&
-            app_status(ui->app)[0] != '\0') {
-            snprintf(line, sizeof line, "● %s    %s",
-                     logging ? "LOGGING" : running ? "ACQUIRING" : "IDLE",
-                     app_status(ui->app));
-            state_class = logging ? "status-recording" : "status-warning";
-        } else if (replay) {
-            if (!replay_loaded) {
-                snprintf(line, sizeof line, "● IDLE    DEVICE REPLAY FILE");
-            } else {
-                char *base = g_path_get_basename(replay_path);
-                if (!running && app_replay_finished(ui->app)) {
-                    snprintf(line, sizeof line, "● COMPLETE    %s    %s SAMPLES", base, grouped);
-                    state_class = "status-offline";
-                } else if (running && replay_paused) {
-                    snprintf(line, sizeof line, "● PAUSED    %s    %s SAMPLES    %s",
-                             base, grouped, speed_text);
-                    state_class = "status-warning";
-                } else if (running) {
-                    snprintf(line, sizeof line, "● REPLAYING    %s    %s SAMPLES    %s",
-                             base, grouped, speed_text);
-                    state_class = "status-connected";
-                } else {
-                    snprintf(line, sizeof line, "● IDLE    %s    %s SAMPLES", base, grouped);
-                }
-                g_free(base);
-            }
-        } else if (logging) {
-            const char *log_path = app_log_path(ui->app);
-            char *base = (log_path != NULL && log_path[0] != '\0')
-                             ? g_path_get_basename(log_path) : NULL;
-            if (simulator) {
-                snprintf(line, sizeof line,
-                         "● LOGGING    SIMULATION ACTIVE    %s SAMPLES    %s    %s",
-                         grouped, sample_text, base != NULL ? base : "");
-            } else {
-                snprintf(line, sizeof line, "● LOGGING    DEVICE %s    %s SAMPLES    %s    %s",
-                         device_name, grouped, sample_text, base != NULL ? base : "");
-            }
-            g_free(base);
-            state_class = "status-recording";
-        } else if (running) {
-            if (simulator) {
-                snprintf(line, sizeof line, "● ACQUIRING    SIMULATION ACTIVE    %s SAMPLES    %s",
-                         grouped, sample_text);
-            } else {
-                snprintf(line, sizeof line, "● ACQUIRING    DEVICE %s    %s SAMPLES    %s",
-                         device_name, grouped, sample_text);
-            }
-            state_class = "status-connected";
-        } else if (simulator) {
-            snprintf(line, sizeof line, "● IDLE    SIMULATION ACTIVE");
-            state_class = "status-warning";
-        } else {
-            snprintf(line, sizeof line, "● IDLE    DEVICE %s", device_name);
+        bool fault = (level == APP_LEVEL_ERROR || level == APP_LEVEL_WARNING) &&
+                     app_status(ui->app)[0] != '\0';
+        if (fault) {
+            set_label(ui->state_label, app_status(ui->app));
+            set_status_class(ui->state_label, "status-warning");
         }
-        set_label(ui->state_label, line);
-        set_status_class(ui->state_label, state_class);
+        gtk_widget_set_visible(ui->status_bar, fault);
     }
 
     {
@@ -600,8 +636,9 @@ static void refresh_ui(Ui *ui)
         field_visible(ui->play_button, bar.show_replay);
         field_visible(ui->pause_button, bar.show_replay);
         field_visible(ui->restart_button, bar.show_replay);
-        field_visible(ui->start_button, bar.show_acquire);
-        field_visible(ui->stop_button, bar.show_acquire);
+        /* One button: it connects, then disconnects. */
+        field_visible(ui->start_button, bar.show_acquire && !running);
+        field_visible(ui->stop_button, bar.show_acquire && running);
         field_visible(ui->session_box, bar.show_logging);
         field_visible(ui->log_button, bar.show_logging);
         if (ui->simulation_action != NULL) {
@@ -635,8 +672,7 @@ static void refresh_ui(Ui *ui)
                                  (running || app_replay_finished(ui->app)));
     set_emphasis(ui->restart_button, FALSE);
 
-    session = gtk_editable_get_text(GTK_EDITABLE(ui->session_entry));
-    if (session_name_usable(session) || replay) {
+    if (replay) {
         ui->session_hint_on = false;
     }
     gtk_widget_set_sensitive(ui->session_entry, (tmd || simulator) && !logging);
@@ -654,7 +690,7 @@ static void refresh_ui(Ui *ui)
     if (ui->session_hint_on) {
         const char *hint = ui->session_message[0] != '\0'
                                ? ui->session_message
-                               : "Enter a session name before logging.";
+                               : "Use letters or numbers in the session name.";
         set_label(ui->session_hint, hint);
         gtk_widget_set_visible(ui->session_hint, TRUE);
         gtk_widget_add_css_class(ui->session_entry, "entry-invalid");
@@ -676,21 +712,39 @@ static void refresh_ui(Ui *ui)
     gtk_widget_set_tooltip_text(ui->export_button, "Stop acquisition before exporting a consistent snapshot of all retained raw samples.");
     gtk_widget_set_sensitive(ui->refresh_button, !running);
     gtk_widget_set_sensitive(ui->review_button, !running);
-    set_button_label(ui->start_button, simulator ? "Start simulation" : "Connect / Acquire");
+    set_button_label(ui->start_button, simulator ? "Start simulation" : "Connect");
     set_button_label(ui->stop_button, simulator ? "Stop simulation" : "Disconnect");
     set_label(ui->log_path, replay ? (replay_loaded ? replay_path : "Open a historical recording") :
               app_log_path(ui->app)[0] ? app_log_path(ui->app) : "Start logging to create a CSV file");
-    set_label(ui->connection, simulator ? "● Simulation" : replay ? "● File review" : running ? "● Connected" : "○ Disconnected");
-    set_status_class(ui->connection, simulator ? "status-warning" : running ? "status-connected" : "status-offline");
     gtk_widget_set_tooltip_text(ui->log_path, gtk_label_get_text(GTK_LABEL(ui->log_path)));
     const char *origin = ui->history_source == APP_SOURCE_SIMULATOR ? "SIMULATION" :
                          ui->history_source == APP_SOURCE_REPLAY ? "Replay" : "TMD-56";
+    bool stale = running && tmd && level == APP_LEVEL_WARNING && samples > 0;
+    bool reviewed = replay && ui->history_source == APP_SOURCE_REPLAY;
     char reading_caption[160];
-    snprintf(reading_caption, sizeof reading_caption, "%s · %s",
-             running ? "Acquiring" : samples ? "Last session readings" : "No measurements",
-             samples || running ? origin : "Connect the instrument to begin");
+    if (stale) {
+        snprintf(reading_caption, sizeof reading_caption,
+                 "Meter not responding, showing the last reading · %s", origin);
+    } else if (running) {
+        const char *state = replay ? (replay_paused ? "Replay paused" : "Replaying")
+                            : samples == 0 ? "Waiting for samples"
+                            : simulator ? "Acquiring" : "Connected";
+        snprintf(reading_caption, sizeof reading_caption, "%s · %s", state,
+                 replay ? "Recording" : origin);
+    } else if (reviewed && app_replay_finished(ui->app)) {
+        snprintf(reading_caption, sizeof reading_caption, "Replay complete");
+    } else if (samples > 0) {
+        snprintf(reading_caption, sizeof reading_caption, "Last session readings · %s", origin);
+    } else {
+        snprintf(reading_caption, sizeof reading_caption, "%s",
+                 replay ? (replay_loaded ? "Ready to play" : "Open a recording to review")
+                 : simulator ? "Simulation ready" : "Not connected");
+    }
     set_label(ui->reading_state, reading_caption);
+    /* In replay the title bar already has an Open recording button. */
+    gtk_widget_set_visible(ui->review_button, !replay);
     update_file_label(ui);
+    update_alarms(ui);
 }
 
 static const char *dropdown_string(GtkWidget *dropdown)
@@ -708,6 +762,64 @@ static const char *dropdown_string(GtkWidget *dropdown)
     }
     text = gtk_string_list_get_string(model, selected);
     return text != NULL ? text : "";
+}
+
+static void save_settings(Ui *ui)
+{
+    Settings settings = {0};
+    int view;
+
+    if (ui->restoring) {
+        return;
+    }
+    snprintf(settings.port, sizeof settings.port, "%s", ui->preferred_port);
+    settings.interval_index = (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->interval_dropdown));
+    settings.view_index = 1;
+    for (view = 0; view < 6; view++) {
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui->view_buttons[view]))) {
+            settings.view_index = view;
+        }
+    }
+    settings.spike_filter = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->spike_check));
+    settings.spike_threshold = gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui->spike_spin));
+    settings.alarms[0] = ui->limits[0];
+    settings.alarms[1] = ui->limits[1];
+    settings.alarm_sound = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->alarm_sound));
+    if (settings_save(&settings) != 0) {
+        g_warning("Could not save the settings");
+    }
+}
+
+static void restore_settings(Ui *ui)
+{
+    Settings settings = {
+        .interval_index = 0,
+        .view_index = 1,
+        .spike_threshold = TMD_DEFAULT_SPIKE_THRESHOLD_C,
+        .alarms = {{.high = 100.0}, {.high = 100.0}},
+        .alarm_sound = true,
+    };
+
+    settings_load(&settings);
+    ui->restoring = true;
+    snprintf(ui->preferred_port, sizeof ui->preferred_port, "%s", settings.port);
+    if (settings.interval_index >= 0 && (size_t)settings.interval_index < tmd_interval_count()) {
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->interval_dropdown),
+                                   (guint)settings.interval_index);
+    }
+    if (settings.view_index >= 0 && settings.view_index < 6) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->view_buttons[settings.view_index]), TRUE);
+    }
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->spike_spin), settings.spike_threshold);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->spike_check), settings.spike_filter);
+    for (int ch = 0; ch < 2; ch++) {
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->high[ch]), settings.alarms[ch].high);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->low[ch]), settings.alarms[ch].low);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->high_on[ch]), settings.alarms[ch].high_on);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->low_on[ch]), settings.alarms[ch].low_on);
+    }
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->alarm_sound), settings.alarm_sound);
+    ui->restoring = false;
 }
 
 static void apply_selected_port(Ui *ui)
@@ -759,7 +871,9 @@ static void refresh_ports(Ui *ui, bool force)
     model = gtk_string_list_new(NULL);
     for (index = 0; index < count; index++) {
         gtk_string_list_append(model, ports[index].name);
-        if (ui->port_name[0] != '\0' && strcmp(ui->port_name, ports[index].name) == 0) {
+        /* The remembered port wins, even if it was plugged in late. */
+        if (strcmp(ui->preferred_port, ports[index].name) == 0 ||
+            (select == GTK_INVALID_LIST_POSITION && strcmp(ui->port_name, ports[index].name) == 0)) {
             select = (guint)index;
         }
         if (ports[index].usb) {
@@ -795,7 +909,10 @@ static void on_port_selected(GObject *object, GParamSpec *pspec, gpointer user_d
     if (((Ui *)user_data)->syncing) {
         return;
     }
-    apply_selected_port(user_data);
+    Ui *ui = user_data;
+    apply_selected_port(ui);
+    snprintf(ui->preferred_port, sizeof ui->preferred_port, "%s", ui->port_name);
+    save_settings(ui);
 }
 
 static gboolean on_tick(gpointer user_data)
@@ -806,6 +923,11 @@ static gboolean on_tick(gpointer user_data)
         refresh_ports(ui, false);
     }
     refresh_ui(ui);
+    gint64 now = g_get_monotonic_time();
+    if (ui->sounding && now - ui->last_sound >= ALARM_REPEAT_US) {
+        ui->last_sound = now;
+        ui->play_alarm(ui->window);
+    }
     if (produced > 0) {
         ui->exported = false;
         gtk_widget_queue_draw(ui->drawing);
@@ -832,6 +954,7 @@ static void on_source_changed(GObject *object, GParamSpec *pspec, gpointer user_
         ui->syncing = false;
         return;
     }
+    ui->monitoring = false;
     ui->device_choice = selected == 1u ? TMD_UI_DEVICE_REPLAY : TMD_UI_DEVICE_TMD56;
     app_set_source(ui->app, ui->device_choice == TMD_UI_DEVICE_REPLAY ? APP_SOURCE_REPLAY
                                                                       : APP_SOURCE_TMD56);
@@ -873,6 +996,7 @@ static void on_interval_changed(GObject *object, GParamSpec *pspec, gpointer use
         return;
     }
     app_set_sample_interval(ui->app, tmd_interval_seconds(selected));
+    save_settings(ui);
     refresh_ui(ui);
 }
 
@@ -903,6 +1027,9 @@ static void on_view_toggled(GtkToggleButton *button, gpointer user_data)
         ui->syncing = true;
         gtk_toggle_button_set_active(button, TRUE);
         ui->syncing = false;
+        ui->plot.manual_time = false;
+        ui->plot.have_span = false;
+        gtk_widget_queue_draw(ui->drawing);
         return;
     }
     ui->syncing = true;
@@ -916,6 +1043,7 @@ static void on_view_toggled(GtkToggleButton *button, gpointer user_data)
         ui->plot.manual_time = false;
         ui->plot.window_seconds = WINDOW_VALUES[index];
     }
+    save_settings(ui);
     gtk_widget_queue_draw(ui->drawing);
 }
 
@@ -970,9 +1098,14 @@ static void on_start(GtkButton *button, gpointer user_data)
         refresh_ui(ui);
         return;
     }
-    reset_plot_cursor(ui);
+    reset_plot_view(ui);
     ui->exported = false;
     ui->history_source = app_source(ui->app);
+    ui->monitoring = true;
+    if (ui->history_source == APP_SOURCE_TMD56) {
+        snprintf(ui->preferred_port, sizeof ui->preferred_port, "%s", ui->port_name);
+        save_settings(ui);
+    }
     refresh_ui(ui);
     gtk_widget_queue_draw(ui->drawing);
 }
@@ -992,7 +1125,7 @@ static void on_play(GtkButton *button, gpointer user_data)
         refresh_ui(ui);
         return;
     }
-    reset_plot_cursor(ui);
+    reset_plot_view(ui);
     ui->exported = false;
     ui->history_source = app_source(ui->app);
     refresh_ui(ui);
@@ -1003,6 +1136,7 @@ static void on_stop(GtkButton *button, gpointer user_data)
 {
     Ui *ui = user_data;
     (void)button;
+    ui->monitoring = false;
     app_stop(ui->app);
     refresh_ui(ui);
 }
@@ -1021,8 +1155,13 @@ static void on_restart(GtkButton *button, gpointer user_data)
 {
     Ui *ui = user_data;
     (void)button;
+    if (!app_is_acquiring(ui->app)) {
+        /* A finished replay starts over like Play, including the keep-data prompt. */
+        on_play(NULL, ui);
+        return;
+    }
     app_replay_restart(ui->app);
-    reset_plot_cursor(ui);
+    reset_plot_view(ui);
     refresh_ui(ui);
     gtk_widget_queue_draw(ui->drawing);
 }
@@ -1061,6 +1200,7 @@ static void on_open_file(GtkButton *button, gpointer data)
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new("Open TMD-56 recording",
         GTK_WINDOW(ui->window), GTK_FILE_CHOOSER_ACTION_OPEN, "Open recording", "Cancel");
     GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
     gtk_file_filter_set_name(filter, "TMD export or CSV");
     const char *patterns[] = {"*.txt", "*.tsv", "*.csv", "*.TXT", "*.TSV", "*.CSV"};
     for (guint i = 0; i < G_N_ELEMENTS(patterns); i++) gtk_file_filter_add_pattern(filter, patterns[i]);
@@ -1076,6 +1216,7 @@ static void on_open_file(GtkButton *button, gpointer data)
 static void on_session_changed(GtkEditable *editable, gpointer user_data)
 {
     (void)editable;
+    ((Ui *)user_data)->session_hint_on = false;
     refresh_ui(user_data);
 }
 
@@ -1092,10 +1233,13 @@ static void on_log_clicked(GtkButton *button, gpointer user_data)
         refresh_ui(ui);
         return;
     }
+    if (session_name_blank(session)) {
+        session = "Session"; /* The logger adds the date and time. */
+    }
     if (!session_name_usable(session)) {
         ui->session_hint_on = true;
         snprintf(ui->session_message, sizeof ui->session_message,
-                 "Enter a session name before logging.");
+                 "Use letters or numbers in the session name.");
         refresh_ui(ui);
         gtk_widget_grab_focus(ui->session_entry);
         return;
@@ -1122,6 +1266,7 @@ static void on_spike_toggled(GtkCheckButton *button, gpointer user_data)
 {
     Ui *ui = user_data;
     app_set_spike_filter(ui->app, gtk_check_button_get_active(button));
+    save_settings(ui);
     refresh_ui(ui);
     gtk_widget_queue_draw(ui->drawing);
 }
@@ -1130,6 +1275,7 @@ static void on_threshold_changed(GtkSpinButton *spin, gpointer user_data)
 {
     Ui *ui = user_data;
     app_set_spike_threshold(ui->app, gtk_spin_button_get_value(spin));
+    save_settings(ui);
     refresh_ui(ui);
     gtk_widget_queue_draw(ui->drawing);
 }
@@ -1186,6 +1332,7 @@ static gboolean on_close_request(GtkWindow *window, gpointer user_data)
     Ui *ui = user_data;
     if (!ui->allow_close && !ui->exported && ui->history_source != APP_SOURCE_REPLAY &&
         history_buffer_count(app_history(ui->app)) > 0) {
+        ui->monitoring = false;
         app_stop(ui->app); refresh_ui(ui);
         GtkWidget *dialog = gtk_message_dialog_new(window, GTK_DIALOG_MODAL,
             GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "Close this session?");
@@ -1274,6 +1421,7 @@ static void on_simulation_state(GSimpleAction *action, GVariant *value, gpointer
         return;
     }
     g_simple_action_set_state(action, value);
+    ui->monitoring = false;
     if (on) {
         app_set_source(ui->app, APP_SOURCE_SIMULATOR);
     } else if (ui->device_choice == TMD_UI_DEVICE_REPLAY) {
@@ -1307,6 +1455,89 @@ static void on_profile_state(GSimpleAction *action, GVariant *parameter, gpointe
     refresh_ui(ui);
 }
 
+static void on_alarm_changed(GtkWidget *widget, gpointer data)
+{
+    Ui *ui = data;
+    (void)widget;
+    for (int ch = 0; ch < 2; ch++) {
+        AlarmLimits *limits = &ui->limits[ch];
+        limits->high_on = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->high_on[ch]));
+        limits->low_on = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->low_on[ch]));
+        limits->high = gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui->high[ch]));
+        limits->low = gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui->low[ch]));
+        ui->alarm[ch] = ALARM_NONE; /* Judge the new limits from scratch. */
+    }
+    ui->silenced = false;
+    save_settings(ui);
+    refresh_ui(ui);
+}
+
+static void on_silence(GtkButton *button, gpointer data)
+{
+    Ui *ui = data;
+    (void)button;
+    ui->silenced = true;
+    refresh_ui(ui);
+}
+
+static GtkWidget *build_alarm_controls(Ui *ui)
+{
+    GtkWidget *grid = gtk_grid_new();
+    GtkWidget *popover = gtk_popover_new();
+
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+    for (int ch = 0; ch < 2; ch++) {
+        ui->high_on[ch] = gtk_check_button_new_with_label(ch == 0 ? "T1 above" : "T2 above");
+        ui->low_on[ch] = gtk_check_button_new_with_label(ch == 0 ? "T1 below" : "T2 below");
+        ui->high[ch] = gtk_spin_button_new_with_range(-250, 3276, 1);
+        ui->low[ch] = gtk_spin_button_new_with_range(-250, 3276, 1);
+        gtk_spin_button_set_digits(GTK_SPIN_BUTTON(ui->high[ch]), 1);
+        gtk_spin_button_set_digits(GTK_SPIN_BUTTON(ui->low[ch]), 1);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->high[ch]), 100);
+
+        GtkWidget *cells[] = {ui->high_on[ch], ui->high[ch], ui->low_on[ch], ui->low[ch]};
+        for (int i = 0; i < 4; i++) {
+            gtk_grid_attach(GTK_GRID(grid), cells[i], i % 2, ch * 2 + i / 2, 1, 1);
+            g_signal_connect(cells[i], i % 2 == 0 ? "toggled" : "value-changed",
+                             G_CALLBACK(on_alarm_changed), ui);
+        }
+    }
+    ui->alarm_sound = gtk_check_button_new_with_label("Play a sound");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->alarm_sound), TRUE);
+    g_signal_connect(ui->alarm_sound, "toggled", G_CALLBACK(on_alarm_changed), ui);
+    gtk_grid_attach(GTK_GRID(grid), ui->alarm_sound, 0, 4, 2, 1);
+    GtkWidget *note = gtk_label_new("Limits are in °C. A watched reading that is lost\n"
+                                    "for 5 seconds also raises an alarm.");
+    gtk_label_set_xalign(GTK_LABEL(note), 0);
+    gtk_grid_attach(GTK_GRID(grid), note, 0, 5, 2, 1);
+    gtk_popover_set_child(GTK_POPOVER(popover), grid);
+
+    ui->alarm_button = gtk_menu_button_new();
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(ui->alarm_button), "Alarms off");
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(ui->alarm_button), popover);
+    gtk_widget_add_css_class(ui->alarm_button, "alarm-menu");
+
+    ui->silence_button = gtk_button_new_with_label("Silence");
+    gtk_widget_add_css_class(ui->silence_button, "silence-button");
+    gtk_widget_set_visible(ui->silence_button, FALSE);
+    g_signal_connect(ui->silence_button, "clicked", G_CALLBACK(on_silence), ui);
+
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_hexpand(ui->reading_state, TRUE);
+    gtk_box_append(GTK_BOX(row), ui->reading_state);
+    gtk_box_append(GTK_BOX(row), ui->silence_button);
+    gtk_box_append(GTK_BOX(row), ui->alarm_button);
+    return row;
+}
+
+static void on_about_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+    (void)action;
+    (void)parameter;
+    on_about(NULL, user_data);
+}
+
 static void install_tools_menu(GtkApplication *gtk_app, GtkWidget *header_bar, Ui *ui)
 {
     GMenu *tools = g_menu_new();
@@ -1337,11 +1568,17 @@ static void install_tools_menu(GtkApplication *gtk_app, GtkWidget *header_bar, U
     g_menu_append_submenu(simulation, "Profile", G_MENU_MODEL(profiles));
     g_menu_append_submenu(tools, "Simulation", G_MENU_MODEL(simulation));
 
+    GSimpleAction *about = g_simple_action_new("about", NULL);
+    g_signal_connect(about, "activate", G_CALLBACK(on_about_action), ui);
+    g_action_map_add_action(G_ACTION_MAP(gtk_app), G_ACTION(about));
+    g_object_unref(about);
+    g_menu_append(tools, "About", "app.about");
+
     tools_button = gtk_menu_button_new();
-    gtk_menu_button_set_label(GTK_MENU_BUTTON(tools_button), "Tools");
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(tools_button), "open-menu-symbolic");
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(tools_button), G_MENU_MODEL(tools));
     gtk_widget_add_css_class(tools_button, "secondary-control");
-    gtk_widget_set_tooltip_text(tools_button, "Simulation and other tools.");
+    gtk_widget_set_tooltip_text(tools_button, "Simulation and About");
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header_bar), tools_button);
     g_object_unref(profiles);
     g_object_unref(simulation);
@@ -1469,7 +1706,9 @@ static GString *session_csv(Ui *ui)
         double values[] = {m->elapsed_seconds, m->t1, m->t2, m->t1 - m->t2};
         for (int j = 0; j < 4; j++) {
             char value[G_ASCII_DTOSTR_BUF_SIZE];
-            if (isfinite(values[j])) g_string_append(csv, g_ascii_dtostr(value, sizeof value, values[j]));
+            /* Three decimals, matching the live CSV log. */
+            if (isfinite(values[j]))
+                g_string_append(csv, g_ascii_formatd(value, sizeof value, "%.3f", values[j]));
             g_string_append_c(csv, ',');
         }
         g_string_append_printf(csv, "%d\n", m->valid ? 1 : 0);
@@ -1507,6 +1746,7 @@ static void on_export(GtkButton *button, gpointer data)
     Ui *ui = data; (void)button;
     GtkFileChooserNative *dialog = gtk_file_chooser_native_new("Export raw session measurements",
         GTK_WINDOW(ui->window), GTK_FILE_CHOOSER_ACTION_SAVE, "Export CSV", "Cancel");
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
     gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog),
         ui->history_source == APP_SOURCE_SIMULATOR ? "SIMULATION-temperatures.csv" : "temperatures.csv");
     g_signal_connect(dialog, "response", G_CALLBACK(on_export_response), ui);
@@ -1547,11 +1787,6 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     App *app = user_data;
     Ui *ui = g_new0(Ui, 1);
     GtkWidget *chrome;
-    GtkWidget *header_rail;
-    GtkWidget *header;
-    GtkWidget *identity;
-    GtkWidget *mark;
-    GtkWidget *line;
     GtkWidget *body;
     GtkWidget *rail;
     GtkWidget *column;
@@ -1584,44 +1819,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_header_bar_set_title_widget(GTK_HEADER_BAR(chrome),
                                     gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
 
-    header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_add_css_class(header, "instrument-header");
-    gtk_widget_set_hexpand(header, TRUE);
-    header_rail = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_add_css_class(header_rail, "brand-rail");
-    identity = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    mark = gtk_label_new("TMD-56");
-    line = gtk_label_new("Dual-input temperature logger");
-    gtk_widget_add_css_class(mark, "product-mark");
-    gtk_widget_add_css_class(line, "product-line");
-    gtk_widget_set_halign(mark, GTK_ALIGN_START);
-    gtk_widget_set_halign(line, GTK_ALIGN_START);
-    gtk_widget_set_valign(identity, GTK_ALIGN_CENTER);
-    gtk_box_append(GTK_BOX(identity), mark);
-    gtk_box_append(GTK_BOX(identity), line);
-
-    ui->about_button = control_button("Help & About", NULL);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(chrome), ui->about_button);
     install_tools_menu(gtk_app, chrome, ui);
-
-    {
-        GdkTexture *icon = gdk_texture_new_from_resource("/com/tmd56/Monitor/icons/tmd56-monitor-128.png");
-        GtkWidget *mark_icon = gtk_image_new_from_paintable(GDK_PAINTABLE(icon));
-        g_object_unref(icon);
-        gtk_image_set_pixel_size(GTK_IMAGE(mark_icon), 36);
-        gtk_widget_add_css_class(mark_icon, "product-icon");
-        gtk_widget_set_valign(mark_icon, GTK_ALIGN_CENTER);
-        gtk_box_append(GTK_BOX(header), mark_icon);
-    }
-    gtk_box_append(GTK_BOX(header), identity);
-
-    {
-        GtkWidget *header_wrap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-        gtk_widget_set_hexpand(header_wrap, TRUE);
-        gtk_box_append(GTK_BOX(header_wrap), header_rail);
-        gtk_box_append(GTK_BOX(header_wrap), header);
-        gtk_header_bar_pack_start(GTK_HEADER_BAR(chrome), header_wrap);
-    }
     gtk_window_set_titlebar(GTK_WINDOW(ui->window), chrome);
 
     body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -1637,64 +1835,51 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_window_set_child(GTK_WINDOW(ui->window), body);
 
     {
-        GtkWidget *control_area = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-        GtkWidget *settings_row = gtk_flow_box_new();
-        gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(settings_row), GTK_SELECTION_NONE);
-        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(settings_row), 8);
-        gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(settings_row), 8);
-        gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(settings_row), 6);
-        GtkWidget *sim_device;
+        GtkWidget *settings = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GdkTexture *icon = gdk_texture_new_from_resource("/com/tmd56/Monitor/icons/tmd56-monitor-128.png");
+        GtkWidget *product_icon = gtk_image_new_from_paintable(GDK_PAINTABLE(icon));
 
-        gtk_widget_add_css_class(control_area, "control-area");
-        gtk_widget_set_valign(settings_row, GTK_ALIGN_CENTER);
-        ui->action_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_widget_set_valign(ui->action_row, GTK_ALIGN_CENTER);
+        g_object_unref(icon);
+        gtk_image_set_pixel_size(GTK_IMAGE(product_icon), 28);
+        gtk_widget_set_margin_start(product_icon, 8);
+        gtk_widget_set_margin_end(product_icon, 4);
+        gtk_box_append(GTK_BOX(settings), product_icon);
 
         ensure_interval_items();
         ui->source_dropdown = make_dropdown(DEVICE_ITEMS, 0);
         gtk_widget_set_size_request(ui->source_dropdown, 148, 28);
-        ui->device_box = inline_field("Source", ui->source_dropdown);
+        ui->device_box = ui->source_dropdown;
         gtk_widget_set_tooltip_text(ui->source_dropdown, "Choose the instrument or a replay file.");
 
-        ui->sim_badge = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_widget_set_margin_start(ui->sim_badge, 16);
-        {
-            GtkWidget *badge = gtk_label_new("SIMULATION ACTIVE");
-            gtk_widget_add_css_class(badge, "simulation-badge");
-            gtk_box_append(GTK_BOX(ui->sim_badge), badge);
-        }
-        sim_device = gtk_label_new("Simulator");
-        gtk_widget_add_css_class(sim_device, "fact-value");
-        gtk_box_append(GTK_BOX(ui->sim_badge), inline_field("Device", sim_device));
+        ui->sim_badge = gtk_label_new("SIMULATION");
+        gtk_widget_add_css_class(ui->sim_badge, "simulation-badge");
+        gtk_widget_set_valign(ui->sim_badge, GTK_ALIGN_CENTER);
 
         ui->scenario_dropdown = make_dropdown(SCENARIO_ITEMS, 0);
-        gtk_widget_set_size_request(ui->scenario_dropdown, 188, 28);
-        ui->scenario_box = inline_field("Profile", ui->scenario_dropdown);
-        gtk_widget_set_margin_start(ui->scenario_box, 16);
+        gtk_widget_set_size_request(ui->scenario_dropdown, 170, 28);
+        ui->scenario_box = ui->scenario_dropdown;
         gtk_widget_set_tooltip_text(ui->scenario_dropdown,
                                     "Choose how the simulator changes T1 and T2.");
 
         ui->interval_dropdown = make_dropdown(interval_items, 0);
         gtk_widget_set_size_request(ui->interval_dropdown, 96, 28);
-        ui->interval_box = inline_field("Sample interval", ui->interval_dropdown);
-        gtk_widget_set_margin_start(ui->interval_box, 16);
-        gtk_widget_set_tooltip_text(ui->interval_dropdown, "Time between measurements.");
+        ui->interval_box = ui->interval_dropdown;
+        gtk_widget_set_tooltip_text(ui->interval_dropdown, "Sample interval: time between measurements.");
 
         ui->file_button = control_button("Open recording…", "file-action");
-        gtk_widget_set_margin_start(ui->file_button, 16);
         gtk_widget_set_tooltip_text(ui->file_button,
                                     "Load a previously recorded TMD-56 or CSV measurement file.");
         ui->file_label = gtk_label_new("No replay file loaded");
         gtk_widget_add_css_class(ui->file_label, "fact-value");
         gtk_label_set_ellipsize(GTK_LABEL(ui->file_label), PANGO_ELLIPSIZE_END);
-        gtk_label_set_max_width_chars(GTK_LABEL(ui->file_label), 28);
+        gtk_label_set_max_width_chars(GTK_LABEL(ui->file_label), 24);
         gtk_label_set_xalign(GTK_LABEL(ui->file_label), 0.0f);
-        ui->file_box = inline_field("File", ui->file_label);
+        ui->file_box = ui->file_label;
         ui->speed_dropdown = make_dropdown(SPEED_ITEMS, 1);
         gtk_widget_set_size_request(ui->speed_dropdown, 84, 28);
-        ui->speed_box = inline_field("Playback speed", ui->speed_dropdown);
-        gtk_widget_set_margin_start(ui->speed_box, 16);
-        gtk_widget_set_tooltip_text(ui->speed_dropdown, "How fast the replay file is played.");
+        ui->speed_box = ui->speed_dropdown;
+        gtk_widget_set_tooltip_text(ui->speed_dropdown, "Playback speed");
 
         /* gtk_drop_down_new takes ownership of the model. */
         ui->port_dropdown = gtk_drop_down_new(G_LIST_MODEL(gtk_string_list_new(NULL)), NULL);
@@ -1702,30 +1887,27 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
         gtk_widget_set_tooltip_text(
             ui->port_dropdown,
             "Plug in the TMD-56. Set it to °C. Hold Power and T1−T2 at startup until it shows channel 0.");
-        ui->port_box = inline_field("Port", ui->port_dropdown);
-        gtk_widget_set_margin_start(ui->port_box, 16);
+        ui->port_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_box_append(GTK_BOX(ui->port_box), ui->port_dropdown);
 
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->device_box, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->sim_badge, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->scenario_box, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->port_box, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->interval_box, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->file_button, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->file_box, -1);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->speed_box, -1);
+        GtkWidget *items[] = {ui->device_box, ui->sim_badge, ui->scenario_box, ui->port_box,
+                              ui->interval_box, ui->file_button, ui->file_box, ui->speed_box};
+        for (guint i = 0; i < G_N_ELEMENTS(items); i++) {
+            gtk_widget_set_valign(items[i], GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(settings), items[i]);
+        }
 
-        ui->start_button = control_button("Connect / Acquire", "acquire-action");
+        ui->start_button = control_button("Connect", "acquire-action");
         ui->stop_button = control_button("Disconnect", "acquire-action");
         gtk_widget_set_tooltip_text(ui->start_button,
                                     "Begin reading measurements from the selected source.");
         gtk_widget_set_tooltip_text(ui->stop_button, "Stop reading measurements.");
 
         ui->session_entry = gtk_entry_new();
-        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->session_entry), "Enter session name");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->session_entry), "Session (date and time are added)");
         gtk_widget_set_size_request(ui->session_entry, 180, 28);
         gtk_widget_set_tooltip_text(ui->session_entry, "Name used for the CSV file.");
         ui->session_box = inline_field("Session name", ui->session_entry);
-        gtk_widget_set_margin_start(ui->session_box, 20);
         ui->session_hint = gtk_label_new("");
         gtk_widget_add_css_class(ui->session_hint, "inline-hint");
         gtk_widget_set_halign(ui->session_hint, GTK_ALIGN_START);
@@ -1741,18 +1923,13 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
         gtk_widget_set_tooltip_text(ui->pause_button, "Pause replay.");
         gtk_widget_set_tooltip_text(ui->restart_button, "Return replay to the first sample.");
 
-        gtk_box_append(GTK_BOX(ui->action_row), ui->start_button);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->stop_button);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->play_button);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->pause_button);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->restart_button);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->session_box);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->log_button);
-        gtk_box_append(GTK_BOX(ui->action_row), ui->session_hint);
-
-        gtk_box_append(GTK_BOX(control_area), settings_row);
-        gtk_flow_box_insert(GTK_FLOW_BOX(settings_row), ui->action_row, -1);
-        gtk_box_append(GTK_BOX(column), control_area);
+        GtkWidget *buttons[] = {ui->start_button, ui->stop_button, ui->play_button,
+                                ui->pause_button, ui->restart_button};
+        for (guint i = 0; i < G_N_ELEMENTS(buttons); i++) {
+            gtk_box_append(GTK_BOX(actions), buttons[i]);
+        }
+        gtk_header_bar_pack_start(GTK_HEADER_BAR(chrome), settings);
+        gtk_header_bar_pack_end(GTK_HEADER_BAR(chrome), actions);
     }
 
     display = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
@@ -1763,7 +1940,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     ui->reading_state = gtk_label_new("No live device readings");
     gtk_widget_add_css_class(ui->reading_state, "path-label");
     gtk_widget_set_halign(ui->reading_state, GTK_ALIGN_START);
-    gtk_box_append(GTK_BOX(display), ui->reading_state);
+    gtk_box_append(GTK_BOX(display), build_alarm_controls(ui));
     channels = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_box_set_homogeneous(GTK_BOX(channels), TRUE);
     gtk_box_append(GTK_BOX(channels), make_channel("T1 · Thermocouple 1", "channel-t1", &ui->t1_value, &ui->t1_stats));
@@ -1775,16 +1952,26 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_widget_set_tooltip_text(ui->spike_mark, "Latest sample exceeds the selected spike threshold. Raw CSV values are preserved.");
     gtk_box_append(GTK_BOX(gtk_widget_get_parent(delta_details)), ui->spike_mark);
     gtk_box_append(GTK_BOX(display), channels);
+    for (int ch = 0; ch < 2; ch++) {
+        ui->channel_box[ch] = gtk_widget_get_parent(
+            gtk_widget_get_parent(ch == 0 ? ui->t1_value : ui->t2_value));
+        ui->alarm_badge[ch] = gtk_label_new("");
+        gtk_widget_add_css_class(ui->alarm_badge[ch], "alarm-badge");
+        gtk_widget_set_visible(ui->alarm_badge[ch], FALSE);
+        gtk_box_append(GTK_BOX(gtk_widget_get_first_child(ui->channel_box[ch])), ui->alarm_badge[ch]);
+    }
+    ui->play_alarm = play_alarm_sound;
     workspace = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_vexpand(workspace, TRUE);
-    gtk_paned_set_position(GTK_PANED(workspace), 530);
+    /* The dock takes what it needs; the graph gets the rest. */
+    gtk_paned_set_resize_end_child(GTK_PANED(workspace), FALSE);
     gtk_paned_set_shrink_start_child(GTK_PANED(workspace), FALSE);
     gtk_paned_set_shrink_end_child(GTK_PANED(workspace), FALSE);
     GtkWidget *analysis = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_size_request(analysis, 600, -1);
     gtk_paned_set_start_child(GTK_PANED(workspace), analysis);
     sidebar = gtk_scrolled_window_new();
-    gtk_widget_set_size_request(sidebar, -1, 128);
+    gtk_widget_set_size_request(sidebar, -1, 150);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sidebar), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     side_content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
     gtk_widget_add_css_class(side_content, "session-panel");
@@ -1798,8 +1985,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_widget_set_vexpand(plot, TRUE);
     gtk_widget_set_margin_start(plot, 16);
     gtk_widget_set_margin_end(plot, 16);
-    gtk_widget_set_margin_top(plot, 12);
-    gtk_widget_set_margin_bottom(plot, 12);
+    gtk_widget_set_margin_top(plot, 8);
+    gtk_widget_set_margin_bottom(plot, 8);
     plot_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(plot_bar, "plot-toolbar");
     plot_title = gtk_label_new("Temperature over time");
@@ -1823,7 +2010,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     gtk_widget_set_focusable(ui->drawing, TRUE);
     gtk_widget_set_vexpand(ui->drawing, TRUE);
     gtk_widget_set_hexpand(ui->drawing, TRUE);
-    gtk_widget_set_size_request(ui->drawing, -1, 80);
+    gtk_widget_set_size_request(ui->drawing, -1, 130);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(ui->drawing), on_draw, ui, NULL);
     gtk_box_append(GTK_BOX(plot), plot_bar);
     gtk_box_append(GTK_BOX(plot), ui->drawing);
@@ -1901,24 +2088,19 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 
     status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(status, "status-bar");
-    ui->state_label = gtk_label_new("● IDLE    DEVICE TMD-56");
-    gtk_widget_add_css_class(ui->state_label, "status-offline");
+    ui->state_label = gtk_label_new("");
+    ui->status_bar = status;
+    gtk_widget_set_visible(status, FALSE);
     gtk_widget_set_hexpand(ui->state_label, TRUE);
     gtk_widget_set_valign(ui->state_label, GTK_ALIGN_CENTER);
     gtk_label_set_xalign(GTK_LABEL(ui->state_label), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(ui->state_label), PANGO_ELLIPSIZE_END);
     gtk_box_append(GTK_BOX(status), ui->state_label);
     gtk_box_append(GTK_BOX(column), status);
-    /* Move recording controls into the resizable session inspector. */
-    g_object_ref(ui->session_box);
-    gtk_box_remove(GTK_BOX(ui->action_row), ui->session_box);
-    gtk_box_append(GTK_BOX(side_content), ui->session_box); g_object_unref(ui->session_box);
-    g_object_ref(ui->log_button);
-    gtk_box_remove(GTK_BOX(ui->action_row), ui->log_button);
-    gtk_box_append(GTK_BOX(side_content), ui->log_button); g_object_unref(ui->log_button);
-    g_object_ref(ui->session_hint);
-    gtk_box_remove(GTK_BOX(ui->action_row), ui->session_hint);
-    gtk_box_append(GTK_BOX(side_content), ui->session_hint); g_object_unref(ui->session_hint);
+    /* Recording controls live in the resizable session dock. */
+    gtk_box_append(GTK_BOX(side_content), ui->session_box);
+    gtk_box_append(GTK_BOX(side_content), ui->log_button);
+    gtk_box_append(GTK_BOX(side_content), ui->session_hint);
     gtk_widget_set_margin_start(ui->session_box, 0);
     gtk_orientable_set_orientation(GTK_ORIENTABLE(ui->session_box), GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_halign(gtk_widget_get_first_child(ui->session_box), GTK_ALIGN_START);
@@ -2007,10 +2189,9 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
 
 
 
-    ui->connection = gtk_label_new("Disconnected");
-    gtk_widget_add_css_class(ui->connection, "connection-label");
-    gtk_box_prepend(GTK_BOX(ui->action_row), ui->connection);
-    ui->refresh_button = control_button("↻ Refresh ports", NULL);
+    ui->refresh_button = gtk_button_new_from_icon_name("view-refresh-symbolic");
+    gtk_widget_add_css_class(ui->refresh_button, "secondary-control");
+    gtk_widget_set_tooltip_text(ui->refresh_button, "Refresh the list of serial ports");
     gtk_box_append(GTK_BOX(ui->port_box), ui->refresh_button);
     g_signal_connect(ui->refresh_button, "clicked", G_CALLBACK(on_refresh), ui);
 
@@ -2038,7 +2219,6 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     g_signal_connect(ui->log_button, "clicked", G_CALLBACK(on_log_clicked), ui);
     g_signal_connect(ui->spike_check, "toggled", G_CALLBACK(on_spike_toggled), ui);
     g_signal_connect(ui->spike_spin, "value-changed", G_CALLBACK(on_threshold_changed), ui);
-    g_signal_connect(ui->about_button, "clicked", G_CALLBACK(on_about), ui);
     g_signal_connect(ui->window, "close-request", G_CALLBACK(on_close_request), ui);
     g_signal_connect(ui->window, "destroy", G_CALLBACK(on_window_destroy), ui);
 
@@ -2047,6 +2227,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
     ui->device_choice = TMD_UI_DEVICE_TMD56;
     app_set_source(app, APP_SOURCE_TMD56);
     app_set_sample_interval(app, 0.5);
+    restore_settings(ui);
     refresh_ports(ui, true);
     refresh_ui(ui);
     /* One poll timer for the life of the window. Acquisition does not add another. */
@@ -2054,6 +2235,11 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data)
         ui->timer_id = g_timeout_add(100, on_tick, ui);
     }
     gtk_window_present(GTK_WINDOW(ui->window));
+    /* Keeps initial focus off the selectable readings, which would highlight one. */
+    gtk_widget_grab_focus(ui->start_button);
+    gtk_label_select_region(GTK_LABEL(ui->t1_value), 0, 0);
+    gtk_label_select_region(GTK_LABEL(ui->t2_value), 0, 0);
+    gtk_label_select_region(GTK_LABEL(ui->dt_value), 0, 0);
 }
 
 int main_window_run(App *app, int argc, char **argv)

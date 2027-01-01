@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(TMD56Monitor VERSION 0.2.0 LANGUAGES C)
+project(TMD56Monitor VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -63,6 +63,8 @@ add_executable(tmd56-monitor
     src/main.c
     src/self_test.c
     src/app.c
+    src/settings.c
+    src/alarm.c
     src/measurement.c
     src/logger.c
     src/history_buffer.c
@@ -88,6 +90,7 @@ if(NOT WIN32)
     target_link_libraries(tmd56-monitor PRIVATE m)
 endif()
 if(WIN32)
+    # Needed for the .rc file, which carries the executable icon.
     enable_language(RC)
     set(TMD_ICON_PATH "${CMAKE_SOURCE_DIR}/resources/icons/tmd56-monitor.ico")
     string(REPLACE "\\" "/" TMD_ICON_PATH "${TMD_ICON_PATH}")
@@ -117,8 +120,6 @@ if(NOT tmd_bundle_rc EQUAL 0)
 endif()
 ")
 else()
-    install(FILES resources/icons/tmd56-monitor.svg
-            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
     install(FILES packaging/linux/tmd56-monitor.desktop
             DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
     install(FILES packaging/linux/com.tmd56.Monitor.metainfo.xml
@@ -157,6 +158,7 @@ target_compile_definitions(test_replay_parser PRIVATE
     TMD_EXAMPLE_PATH="${CMAKE_SOURCE_DIR}/examples/sample_tmd_export.txt"
     TMD_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures"
 )
+target_link_libraries(test_replay_parser PRIVATE PkgConfig::GLIB2)
 if(NOT WIN32)
     target_link_libraries(test_replay_parser PRIVATE m)
 endif()
@@ -234,6 +236,21 @@ if(NOT WIN32)
     target_link_libraries(test_tmd56_frame PRIVATE m)
 endif()
 add_test(NAME tmd56_frame COMMAND test_tmd56_frame)
+
+add_executable(test_settings
+    tests/test_settings.c
+    src/settings.c
+)
+tmd_apply_c_target(test_settings)
+target_link_libraries(test_settings PRIVATE PkgConfig::GLIB2)
+add_test(NAME settings COMMAND test_settings)
+
+add_executable(test_alarm tests/test_alarm.c src/alarm.c)
+tmd_apply_c_target(test_alarm)
+if(NOT WIN32)
+    target_link_libraries(test_alarm PRIVATE m)
+endif()
+add_test(NAME alarm COMMAND test_alarm)
 
 # Runs on a real or virtual GTK display; headless CTest reports a skip.
 get_target_property(TMD_UI_TEST_SOURCES tmd56-monitor SOURCES)

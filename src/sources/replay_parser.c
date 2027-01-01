@@ -2,6 +2,8 @@
 
 #include "sources/replay_parser.h"
 
+#include <glib.h>
+
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -66,7 +68,8 @@ static bool parse_number(const char *text, double *out)
     if (text == NULL || text[0] == '\0') {
         return false;
     }
-    value = strtod(text, &end);
+    /* Files always use a decimal point, whatever the desktop locale says. */
+    value = g_ascii_strtod(text, &end);
     if (end == text) {
         return false;
     }
@@ -285,6 +288,23 @@ static const char *field_at(char **fields, size_t nfields, int index)
     return fields[index];
 }
 
+/*
+ * valid=0 with two numbers means the file rejects the row, so both are dropped.
+ * valid=0 with one number is a single-probe recording: keep the fitted channel.
+ */
+static void finish_row(ParsedRow *row, int t1_kind, int t2_kind, bool flagged_invalid)
+{
+    bool rejected = flagged_invalid && t1_kind == 1 && t2_kind == 1;
+
+    if (rejected || t1_kind != 1) {
+        row->t1 = nan("");
+    }
+    if (rejected || t2_kind != 1) {
+        row->t2 = nan("");
+    }
+    row->valid = !flagged_invalid && t1_kind == 1 && t2_kind == 1;
+}
+
 static bool row_from_mapped(char **fields, size_t nfields, int time_i, int t1_i, int t2_i,
                             int valid_i, ParsedRow *row)
 {
@@ -315,17 +335,7 @@ static bool row_from_mapped(char **fields, size_t nfields, int time_i, int t1_i,
     if (valid_i >= 0 && (size_t)valid_i < nfields && strcmp(fields[valid_i], "0") == 0) {
         forced_invalid = true;
     }
-    if (forced_invalid || t1_kind != 1 || t2_kind != 1) {
-        if (forced_invalid || t1_kind != 1) {
-            row->t1 = nan("");
-        }
-        if (forced_invalid || t2_kind != 1) {
-            row->t2 = nan("");
-        }
-        row->valid = false;
-    } else {
-        row->valid = true;
-    }
+    finish_row(row, t1_kind, t2_kind, forced_invalid);
     return true;
 }
 
@@ -371,20 +381,14 @@ static bool row_from_fields(char **fields, size_t nfields, ParsedRow *row)
         const char *flag = fields[nfields - 1u];
         bool flag_is_valid = strcmp(flag, "0") == 0 || strcmp(flag, "1") == 0;
         if (parse_number(fields[1], &elapsed) && flag_is_valid) {
-            bool forced_invalid = strcmp(flag, "0") == 0;
-            int t1_kind = forced_invalid ? 0 : channel_kind(fields[2], &row->t1);
-            int t2_kind = forced_invalid ? 0 : channel_kind(nfields >= 4u ? fields[3] : "", &row->t2);
-            if (!forced_invalid && (t1_kind < 0 || t2_kind < 0)) {
+            bool flagged_invalid = strcmp(flag, "0") == 0;
+            int t1_kind = channel_kind(fields[2], &row->t1);
+            int t2_kind = channel_kind(fields[3], &row->t2);
+            if (!flagged_invalid && (t1_kind < 0 || t2_kind < 0)) {
                 return false;
             }
             row->elapsed = elapsed;
-            if (forced_invalid || t1_kind != 1) {
-                row->t1 = nan("");
-            }
-            if (forced_invalid || t2_kind != 1) {
-                row->t2 = nan("");
-            }
-            row->valid = !forced_invalid && t1_kind == 1 && t2_kind == 1;
+            finish_row(row, t1_kind, t2_kind, flagged_invalid);
             return true;
         }
     }

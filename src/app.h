@@ -52,6 +52,8 @@ void app_set_spike_filter(App *app, bool enabled);
 void app_set_spike_threshold(App *app, double threshold_c);
 
 bool app_is_acquiring(const App *app);
+/* True while the source reports that it is not delivering readings. */
+bool app_source_attention(const App *app);
 bool app_is_logging(const App *app);
 AppStatusLevel app_status_level(const App *app);
 const char *app_status(const App *app);

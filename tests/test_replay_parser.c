@@ -164,6 +164,33 @@ static void test_csv_and_simple(void)
     remove(path);
 }
 
+/* A log made with one probe fitted must reload with that probe's readings. */
+static void test_single_probe_log_round_trip(void)
+{
+    static const char fixture[] =
+        "timestamp,elapsed_s,t1_c,t2_c,delta_t_c,valid\n"
+        "2026-09-24T18:30:00.000,0.000,24.500,,,0\n"
+        "2026-09-24T18:30:01.000,1.000,,26.250,,0\n";
+    char path[512];
+    char error[128];
+    ReplaySample *samples = NULL;
+    size_t count = 0;
+
+    EXPECT(write_temp(path, sizeof path, fixture) == 0);
+    EXPECT(replay_parse_path(path, &samples, &count, NULL, error, sizeof error) == 0);
+    EXPECT(count == 2u);
+    if (count == 2u && samples != NULL) {
+        EXPECT(!samples[0].valid);
+        EXPECT(fabs(samples[0].t1 - 24.5) < 1e-9);
+        EXPECT(!isfinite(samples[0].t2));
+        EXPECT(!samples[1].valid);
+        EXPECT(!isfinite(samples[1].t1));
+        EXPECT(fabs(samples[1].t2 - 26.25) < 1e-9);
+    }
+    replay_samples_free(samples);
+    remove(path);
+}
+
 static void test_header_only_is_rejected(void)
 {
     static const char fixture[] = "File Name:\tonly.txt\nDescription:\n";
@@ -435,6 +462,7 @@ int main(void)
     test_tmd_export();
     test_midnight_wrap();
     test_csv_and_simple();
+    test_single_probe_log_round_trip();
     test_header_only_is_rejected();
     test_shipped_example();
     test_fixtures();

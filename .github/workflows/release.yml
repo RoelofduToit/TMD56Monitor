@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - "v*"
-      - "!v0.2.0"
 
 permissions:
   contents: write
@@ -33,6 +32,8 @@ jobs:
             libfuse2
       - name: AppImage
         run: packaging/linux/build-appimage.sh
+      - name: Test Linux build
+        run: ctest --test-dir build-appimage --output-on-failure
       - name: Debian package
         run: |
           cmake -S . -B build-deb -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
@@ -88,6 +89,8 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
+      - name: Test Windows build
+        run: ctest --test-dir build --output-on-failure
       - name: Portable directory
         run: cmake --install build --prefix "$GITHUB_WORKSPACE/dist/TMD56Monitor"
       - name: Self-test the bundle without MSYS2 on PATH
@@ -170,5 +173,13 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: release/**
-          generate_release_notes: true
+          name: TMD-56 Temperature Logger ${{ github.ref_name }}
+          body: |
+            Adds high and low alarms and remembers your settings.
+
+            - Windows: run `TMD56Monitor-Setup-x64.exe`, or unzip the portable zip.
+            - Linux: use the AppImage or the `.deb`.
+
+            The Windows files are not code signed, so Windows may show a warning.
+            Reading from the meter is experimental. Not an official Amprobe product.
           fail_on_unmatched_files: true

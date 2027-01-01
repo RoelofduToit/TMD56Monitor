@@ -12,6 +12,9 @@
 #include <glib/gstdio.h>
 #include "sources/replay_parser.h"
 
+static int alarm_sounds;
+static void count_alarm(GtkWidget *widget) { (void)widget; alarm_sounds++; }
+
 static gboolean finish_wait(gpointer data)
 {
     g_main_loop_quit(data);
@@ -55,6 +58,29 @@ static GtkWidget *file_chooser(void)
     return NULL;
 }
 
+#ifdef G_OS_WIN32
+/* GTK shows the real Windows file dialog, which a test cannot drive. Hand the
+ * application's own response handler a dialog that is filled in but never shown. */
+static void answer_chooser(Ui *ui, GtkFileChooserAction action, const char *path,
+                           void (*handler)(GtkNativeDialog *, int, gpointer))
+{
+    GtkFileChooserNative *dialog = gtk_file_chooser_native_new("test",
+        GTK_WINDOW(ui->window), action, NULL, NULL);
+    GFile *file = g_file_new_for_path(path);
+    if (action == GTK_FILE_CHOOSER_ACTION_SAVE) {
+        GFile *folder = g_file_get_parent(file);
+        char *name = g_file_get_basename(file);
+        assert(gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dialog), folder, NULL));
+        gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), name);
+        g_free(name); g_object_unref(folder);
+    } else {
+        assert(gtk_file_chooser_set_file(GTK_FILE_CHOOSER(dialog), file, NULL));
+    }
+    g_object_unref(file); settle(500);
+    handler(GTK_NATIVE_DIALOG(dialog), GTK_RESPONSE_ACCEPT, ui);
+}
+#endif
+
 int main(void)
 {
     g_set_prgname("tmd56-ui-validation");
@@ -83,6 +109,7 @@ int main(void)
 
     assert(!app_is_acquiring(app));
     on_refresh(NULL, ui);
+    assert(!gtk_label_get_selection_bounds(GTK_LABEL(ui->t2_value), NULL, NULL));
     capture(ui, "disconnected.png");
     g_action_change_state(G_ACTION(ui->simulation_action), g_variant_new_boolean(TRUE));
     assert(app_source(app) == APP_SOURCE_SIMULATOR);
@@ -92,8 +119,15 @@ int main(void)
     gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->interval_dropdown), 0);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->scenario_dropdown), 1);
     on_start(NULL, ui); assert(app_is_acquiring(app));
+    /* A blank name records under a default one; punctuation alone is refused. */
+    on_log_clicked(NULL, ui); assert(app_is_logging(app));
+    assert(strstr(app_log_path(app), "SIMULATION_Session_"));
+    on_log_clicked(NULL, ui); assert(!app_is_logging(app));
+    gtk_editable_set_text(GTK_EDITABLE(ui->session_entry), "!!!");
     on_log_clicked(NULL, ui); assert(!app_is_logging(app));
     assert(gtk_widget_get_visible(ui->session_hint));
+    /* One connection button at a time. */
+    assert(!gtk_widget_get_visible(ui->start_button) && gtk_widget_get_visible(ui->stop_button));
     gtk_editable_set_text(GTK_EDITABLE(ui->session_entry), "UI validation");
     on_log_clicked(NULL, ui); assert(app_is_logging(app));
     assert(strstr(app_log_path(app), "SIMULATION_"));
@@ -147,7 +181,13 @@ int main(void)
     assert(app_set_replay_file(review, export_path, export_error, sizeof export_error) == 0);
     assert(app_replay_sample_count(review) == history_buffer_count(app_history(app)));
     app_destroy(review); g_string_free(csv, TRUE); g_free(export_path);
-        on_export(NULL, ui); settle(200);
+#ifdef G_OS_WIN32
+    char *target = g_build_filename(directory, "saved-via-dialog.csv", NULL);
+    answer_chooser(ui, GTK_FILE_CHOOSER_ACTION_SAVE, target, on_export_response);
+    g_free(target);
+    GtkWidget *chooser = NULL;
+#else
+    on_export(NULL, ui); settle(200);
     GtkWidget *chooser = file_chooser();
     assert(chooser);
     GFile *folder = g_file_new_for_path(directory);
@@ -155,15 +195,29 @@ int main(void)
     gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), "saved-via-dialog.csv");
     g_object_unref(folder); settle(800);
     gtk_dialog_response(GTK_DIALOG(chooser), GTK_RESPONSE_ACCEPT); settle(500);
+#endif
     char *saved = g_build_filename(directory, "saved-via-dialog.csv", NULL);
     assert(g_file_test(saved, G_FILE_TEST_IS_REGULAR)); assert(ui->exported); g_free(saved);
         gtk_window_set_default_size(window, 1000, 720); settle(200);
+#ifdef G_OS_WIN32
+    /* Windows does not shrink a mapped window on request, so check that the
+     * layout would allow the user to drag it down to the compact size. */
+    int min_width, min_height;
+    gtk_widget_measure(GTK_WIDGET(window), GTK_ORIENTATION_HORIZONTAL, -1, &min_width, NULL, NULL, NULL);
+    gtk_widget_measure(GTK_WIDGET(window), GTK_ORIENTATION_VERTICAL, 1000, &min_height, NULL, NULL, NULL);
+    assert(min_width <= 1000 && min_height <= 720);
+#else
     assert(gtk_widget_get_width(GTK_WIDGET(window)) <= 1000);
     assert(gtk_widget_get_height(GTK_WIDGET(window)) <= 720);
+#endif
     capture(ui, "compact.png");
+    /* The graph stays tall enough to draw at the compact size. */
+    assert(gtk_widget_get_height(ui->drawing) >= 130);
+#ifndef G_OS_WIN32
     on_open_file(NULL, ui); settle(200);
     chooser = file_chooser(); assert(chooser);
     gtk_dialog_response(GTK_DIALOG(chooser), GTK_RESPONSE_CANCEL); settle(100);
+#endif
     on_about(NULL, ui); settle(100);
     GListModel *windows = gtk_window_get_toplevels();
     for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
@@ -177,12 +231,17 @@ int main(void)
     csv = session_csv(ui);
     assert(strstr(csv->str, "# Source: SIMULATION")); /* Provenance survives switching controls. */
     g_string_free(csv, TRUE);
+#ifdef G_OS_WIN32
+    answer_chooser(ui, GTK_FILE_CHOOSER_ACTION_OPEN, TMD_EXAMPLE_PATH, on_file_response);
+    settle(250);
+#else
     on_open_file(NULL, ui); settle(250);
     chooser = file_chooser(); assert(chooser);
     GFile *fixture = g_file_new_for_path(TMD_EXAMPLE_PATH);
     assert(gtk_file_chooser_set_file(GTK_FILE_CHOOSER(chooser), fixture, NULL));
     g_object_unref(fixture); settle(500);
     gtk_dialog_response(GTK_DIALOG(chooser), GTK_RESPONSE_ACCEPT); settle(250);
+#endif
     assert(app_replay_sample_count(app) > 0);
     ui->allow_reset = true;
     refresh_ui(ui); on_play(NULL, ui); assert(app_is_acquiring(app));
@@ -199,6 +258,71 @@ int main(void)
     assert(history_buffer_count(app_history(app)) == app_replay_sample_count(app));
     capture(ui, "replay.png");
     on_stop(NULL, ui);
+
+    /* Restarting a finished replay must not silently discard a live session. */
+    g_action_change_state(G_ACTION(ui->simulation_action), g_variant_new_boolean(TRUE));
+    ui->allow_reset = true;
+    on_start(NULL, ui); settle(600); on_stop(NULL, ui);
+    size_t live_samples = history_buffer_count(app_history(app));
+    assert(live_samples > 0 && !ui->exported);
+    g_action_change_state(G_ACTION(ui->simulation_action), g_variant_new_boolean(FALSE));
+    assert(app_source(app) == APP_SOURCE_REPLAY);
+    on_restart(NULL, ui);
+    assert(!app_is_acquiring(app));
+    assert(history_buffer_count(app_history(app)) == live_samples);
+    assert(ui->history_source == APP_SOURCE_SIMULATOR);
+
+    /* Picking the active time range again leaves a zoomed or panned view. */
+    ui->plot.manual_time = true;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->view_buttons[5]), FALSE);
+    assert(!ui->plot.manual_time);
+    /* Alarms: colour, word and sound, then silence. */
+    ui->play_alarm = count_alarm;
+    g_action_change_state(G_ACTION(ui->simulation_action), g_variant_new_boolean(TRUE));
+    assert(gtk_widget_get_visible(ui->review_button));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->high[0]), 10);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->high_on[0]), TRUE);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->low[1]), 60);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->low_on[1]), TRUE);
+    ui->allow_reset = true;
+    on_start(NULL, ui); settle(600);
+    assert(ui->alarm[0] == ALARM_HIGH && ui->alarm[1] == ALARM_LOW);
+    assert(gtk_widget_has_css_class(ui->channel_box[0], "alarm-high"));
+    assert(gtk_widget_get_visible(ui->alarm_badge[1]));
+    assert(alarm_sounds == 1 && gtk_widget_get_visible(ui->silence_button));
+    capture(ui, "alarm.png");
+    on_silence(NULL, ui);
+    ui->last_sound = 0; settle(300);
+    assert(alarm_sounds == 1 && ui->alarm[0] == ALARM_HIGH);
+    /* Pressing Stop is deliberate, so it clears the alarms. */
+    on_stop(NULL, ui);
+    assert(ui->alarm[0] == ALARM_NONE && !gtk_widget_get_visible(ui->alarm_badge[0]));
+    /* Acquisition that ends by itself is reported. */
+    ui->allow_reset = true;
+    on_start(NULL, ui); settle(300);
+    app_stop(app); settle(300);
+    assert(ui->alarm[0] == ALARM_NO_READING && ui->alarm[1] == ALARM_NO_READING);
+    on_stop(NULL, ui);
+    g_action_change_state(G_ACTION(ui->simulation_action), g_variant_new_boolean(FALSE));
+    assert(app_source(app) == APP_SOURCE_REPLAY);
+    assert(!gtk_widget_get_visible(ui->review_button));
+
+    /* Choices come back in a new window. */
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->interval_dropdown), 2);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->view_buttons[3]), TRUE);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui->spike_spin), 42);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->spike_check), TRUE);
+    gtk_window_destroy(window); settle(20);
+    g_free(ui);
+    on_activate(gtk_app, app); settle(250);
+    window = gtk_application_get_windows(gtk_app)->data;
+    ui = g_object_get_data(G_OBJECT(window), "tmd-ui"); assert(ui);
+    assert(gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->interval_dropdown)) == 2);
+    assert(ui->plot.window_seconds == WINDOW_VALUES[3]);
+    assert(gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui->spike_spin)) == 42);
+    assert(app_spike_filter_enabled(app));
+    assert(ui->limits[0].high_on && ui->limits[0].high == 10);
+    assert(ui->limits[1].low_on && ui->limits[1].low == 60);
     gtk_window_destroy(window); settle(20);
     g_object_unref(gtk_app); app_destroy(app); g_free(ui); g_free(directory);
     return 0;

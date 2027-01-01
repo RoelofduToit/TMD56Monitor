@@ -13,6 +13,7 @@
   <launchable type="desktop-id">tmd56-monitor.desktop</launchable>
   <icon type="stock">tmd56-monitor</icon>
   <releases>
+    <release version="0.3.0" date="2027-01-01"/>
     <release version="0.2.0" date="2026-10-14">
       <description>
         <p>Reads temperatures from a TMD-56 over the serial port and lists the ports in the window.</p>

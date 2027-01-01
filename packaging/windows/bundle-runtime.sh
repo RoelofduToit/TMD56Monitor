@@ -77,6 +77,13 @@ is_mingw_runtime() {
 copy_dll() {
     local src=$1
     local base dest
+    # Most dependencies repeat. Return before starting any helper process, which
+    # is slow under MSYS2.
+    base=${src##*[/\\]}
+    [[ ! -f "$prefix/$base" ]] || return 0
+    case "$src" in
+        [A-Za-z]:[/\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\]*|/[a-z]/[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/*) return 0 ;;
+    esac
     src=$(to_unix "$src")
     [[ -f "$src" ]] || return 0
     if skip_dll "$src" || ! is_mingw_runtime "$src"; then

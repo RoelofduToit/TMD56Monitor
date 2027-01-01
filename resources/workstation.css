@@ -82,3 +82,28 @@ window.amprobe-shell expander:focus-visible {
 }
 window.amprobe-shell .plot-container button:focus-visible,
 window.amprobe-shell .plot-container checkbutton:focus-visible check { outline-color: @tmd_cyan; }
+
+/* Controls sit in the title bar. */
+window.amprobe-shell headerbar.chrome { padding: 6px 8px; }
+
+/* Readings large enough to read from across a bench. */
+window.amprobe-shell .measurement-channel.channel-t1 .measurement-number,
+window.amprobe-shell .measurement-channel.channel-t2 .measurement-number,
+window.amprobe-shell .measurement-channel.channel-delta .measurement-number { font-size: 64px; }
+window.amprobe-shell .measurement-unit { font-size: 22px; }
+window.amprobe-shell .measurement-channel .measurement-number.empty-reading { color: alpha(@tmd_lcd_ink, 0.35); }
+window.amprobe-shell headerbar.chrome button.primary-control,
+window.amprobe-shell headerbar.chrome button.secondary-control,
+window.amprobe-shell headerbar.chrome dropdown,
+window.amprobe-shell headerbar.chrome menubutton > button { min-height: 28px; padding-top: 0; padding-bottom: 0; }
+
+/* Alarms: a filled channel plus a word, so colour is not the only signal. */
+window.amprobe-shell .measurement-channel.alarm-high { background: #ee9d92; }
+window.amprobe-shell .measurement-channel.alarm-low { background: #9fc7e8; }
+window.amprobe-shell .measurement-channel.alarm-lost { background: #ecc766; }
+window.amprobe-shell .alarm-badge { font-weight: 700; color: #1b1c1a; }
+window.amprobe-shell .silence-button,
+window.amprobe-shell .alarm-menu > button {
+  min-height: 24px; padding: 0 10px; border-radius: 4px; background-image: none;
+  background-color: @tmd_graphite; color: @tmd_text;
+}

@@ -38,6 +38,12 @@ static void replay_capture(ReplaySource *source)
 static const char *file_name(const ReplaySource *source)
 {
     const char *slash = strrchr(source->path, '/');
+#if defined(_WIN32)
+    const char *backslash = strrchr(source->path, '\\');
+    if (backslash != NULL && (slash == NULL || backslash > slash)) {
+        slash = backslash;
+    }
+#endif
     if (slash != NULL && slash[1] != '\0') {
         return slash + 1;
     }

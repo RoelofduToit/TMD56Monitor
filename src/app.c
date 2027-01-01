@@ -547,6 +547,11 @@ bool app_is_acquiring(const App *app)
     return app != NULL && app->acquiring;
 }
 
+bool app_source_attention(const App *app)
+{
+    return app != NULL && app->acquiring && app->active->attention;
+}
+
 bool app_is_logging(const App *app)
 {
     return app != NULL && logger_is_open(app->logger);

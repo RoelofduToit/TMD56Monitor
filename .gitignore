@@ -7,4 +7,19 @@ cmake-build-*/
 
 logs/
 
-logs/
+design/__pycache__/
+
+# Local tool run state
+/build-activity.log
+/craft.json
+/feed.json
+/usage.json
+/capture/
+/checks/
+/inbox/
+/investigation.cany/
+/reference/
+
+# Older staging copy and design-tool output; not part of the release
+/app/
+/design/

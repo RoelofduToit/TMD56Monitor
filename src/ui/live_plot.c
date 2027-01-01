@@ -589,24 +589,6 @@ void live_plot_draw(LivePlot *plot, cairo_t *cr, int width, int height)
                            t0, t1, y0, y1, plot_x, plot_y, plot_w, plot_h);
     }
 
-    /* Legend follows channel visibility, including the derived trace. */
-    int legend_row = 0;
-    for (int channel = 0; channel < 3; channel++) {
-        if ((channel == 0 && plot->hide_t1) || (channel == 1 && plot->hide_t2) ||
-            (channel == 2 && !plot->show_delta)) continue;
-        double row_y = plot_y + 20.0 + legend_row++ * 20.0;
-        paint(cr, palette->bg);
-        cairo_rectangle(cr, plot_x + plot_w - 94, row_y - 10, 88, 20);
-        cairo_fill(cr);
-        paint(cr, channel == 0 ? palette->t1 : channel == 1 ? palette->t2 : palette->mark);
-        cairo_set_line_width(cr, 2);
-        cairo_move_to(cr, plot_x + plot_w - 84, row_y);
-        cairo_line_to(cr, plot_x + plot_w - 64, row_y); cairo_stroke(cr);
-        paint(cr, palette->axis);
-        draw_text(cr, plot_x + plot_w - 56, row_y + 4,
-                  channel == 0 ? "T1" : channel == 1 ? "T2" : "ΔT", 0);
-    }
-
     if (plot->overlay != NULL && plot->overlay[0] != '\0' && count == 0u) {
         paint(cr, palette->axis);
         draw_text(cr, plot_x + plot_w / 2.0, plot_y + plot_h / 2.0, plot->overlay, 1);
